@@ -1,14 +1,13 @@
-#include <jni.h>
 #include <dlfcn.h>
-#include "Substrate.h"
-#include <android/log.h>
 #include <memory>
 #include "main.h"
 #include <sys/mman.h>
 #include <vector>
 #include <string>
 #include <cmath>
-#include "minIni/minIni.h"
+#include "../../libs/minIni/jni/minIni.h"
+#include <deque>
+#include <cstdio>
 
 struct soinfo2 {
 	char name[128];
@@ -20,16 +19,43 @@ struct soinfo2 {
 };
 static soinfo2* handle;
 
+#if defined(__i386__)
+#include "../../libs/subhook/subhook.h"
+static void ZzHookReplace(void* fun, void* my_fun, void** orig) {
+	subhook_t fun_hook = subhook_new(fun, my_fun, SUBHOOK_TRAMPOLINE);
+	subhook_install(fun_hook);
+	if (orig) *orig = subhook_get_trampoline(fun_hook);
+}
+#define THUMB_BIT 0
+#else
+#include "../../libs/HookZz/include/hookzz.h"
+#define THUMB_BIT 1
+#endif
+
+#if defined(NINECRAFT)
+static const char* path = "./storage/games/com.mojang/minecraftpe/better011.txt";
+#else
+static const char* path = "/storage/emulated/0/games/com.mojang/minecraftpe/better011.txt";
+#include <jni.h>
+#include <android/log.h>
+#endif
+
+std::unordered_map<std::string, bool> config;
+static std::string server_name = "";
+static int port = 19132;
+static int maxplayers = 5;
+
 struct FullTile {
 	uint8_t id;
 	uint8_t data;
 };
 
 struct Boat {
-	char pad[0x54];
-	float yRot;
-	char pad2[0xEC];
-	float paddleAngle;
+#if defined(__i386__)
+	char pad[0x144];
+#else
+	char pad[0x148];
+#endif
 	float paddleStrength[2];
 };
 
@@ -47,13 +73,14 @@ struct OreFeature {
 struct Tile {
 	char pad[0x12];
 	short id;
+	char pad2[0x78];
 };
 
 struct ItemInstance {
 	short count;
 	short dmg;
 	Tile* tile;
-	void* item;
+	char pad[4];
 	bool valid;
 };
 
@@ -70,22 +97,86 @@ struct TilePos {
 	int z;
 };
 
-bool v0_11_1_2 = false;
-bool v0_11_1_1 = false;
+struct Entity {
+	char pad[24];
+	float x;
+	float y;
+	float z;
+	char pad2[12];
+	void* tileSource;
+	char pad3[4];
+	void* level;
+	char pad4[12];
+	float motionX;
+	float motionY;
+	float motionZ;
+	float rotationYaw;
+	float rotationPitch;
+	char pad5[160];
+	void* riding;
+	char pad6[4];
+	void* fishing_hook;
+#if defined(__i386__)
+	char pad7[80];
+#else
+	char pad7[84];
+#endif
+	float rotationYawHead;
+	char pad8[60];
+	float walkSpeed;
+	char pad9[2624];
+	float interpolatorPitch;
+	float interpolatorYaw;
+	float interpolatorSteps;
+	char pad10[145];
+	bool isFlying;
+	bool allowFlying;
+	bool creative;
+#if defined(__i386__)
+	char pad11[44];
+#else
+	char pad11[56];
+#endif
+	void* inventory;
+	char pad12[8];
+	void* playerChunkSource;
+	char pad13[51];
+	bool ready;
+};
 
-static void (*origPlaceBlock)(FullTile*, void*, FullTile*);
-static void hookPlaceBlock(FullTile* out, void* self, FullTile* in) {
-	origPlaceBlock(out, self, in);
-	if (out->id == 198) out->id = 13;
+static void mprotectPatch(uintptr_t addr, void* patch, int size, bool flush) {
+	uintptr_t targetAddr = handle->base + addr;
+	uintptr_t pageStart = targetAddr & ~0xFFF;
+	mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
+	memcpy((void*)targetAddr, patch, size);
+	mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_EXEC);
+	if (flush) __builtin___clear_cache((char*)targetAddr, (char*)(targetAddr + size));
 }
 
+static bool isFlat = false;
+#if defined(__i386__)
+static FullTile (*origVillageBiomeBlock)(void*, FullTile*);
+static FullTile hookVillageBiomeBlock(void* self, FullTile* in) {
+	FullTile out;
+	if (isFlat) out = *in;
+	else out = origVillageBiomeBlock(self, in);
+	if (out.id == 198 && config["gravel_paths"]) out.id = 13;
+	return out;
+}
+#else
+static void (*origVillageBiomeBlock)(FullTile*, void*, FullTile*);
+static void hookVillageBiomeBlock(FullTile* out, void* self, FullTile* in) {
+	if (isFlat) memcpy(out, in, 2);
+	else origVillageBiomeBlock(out, self, in);
+	if (out->id == 198 && config["gravel_paths"]) out->id = 13;
+}
+#endif
+
 static void (*origSkinRepo)(void*, void*, void*, void*);
-static void hookSkinRepo(void* self, void* gameStore, void* textures, void* path) {
-	origSkinRepo(self, gameStore, textures, path);
-	uint32_t* vecBegin  = *(uint32_t**)((uint8_t*)self + 0x10);
-	uint32_t** vecEnd   =  (uint32_t**)((uint8_t*)self + 0x14);
-	uint32_t** vecCap   =  (uint32_t**)((uint8_t*)self + 0x18);
-	*vecEnd = (uint32_t*)((uint8_t*)vecBegin + 4);
+static void hookSkinRepo(void* self, void* gameStore, void* a, void* b) {
+	origSkinRepo(self, gameStore, a, b);
+	auto skinPacks = (std::vector<void*>*)((char*)self + 0x10);
+	skinPacks->erase(skinPacks->begin() + 1, skinPacks->end());
 }
 
 static bool (*origShovelUseOn)(void*, void*, void*, int, int, int, signed char, float, float, float);
@@ -115,10 +206,10 @@ static void* hookUseFood(FoodItem* self, void* ii, void* player) {
 	return origUseFood(self, ii, player);
 }
 
-static void (*origSetFoodEffect)(FoodItem*, int, int, int, float);
-static void hookSetFoodEffect(FoodItem* self, int a, int b, int c, float d) {
-	if (self->id == 365) return;
-	origSetFoodEffect(self, a, b, c, d);
+static void* (*origSetFoodEffect)(FoodItem*, int, int, int, float);
+static void* hookSetFoodEffect(FoodItem* self, int a, int b, int c, float d) {
+	if (self->id == 365) return self;
+	return origSetFoodEffect(self, a, b, c, d);
 }
 
 static void* squidPtr;
@@ -147,9 +238,9 @@ static void hookAddShapedRecipe2(void* self, ItemInstance* output, void* pattern
 	origAddShapedRecipe2(self, output, pattern1, ingredients);
 }
 
-static bool (*origSetPos)(void*, TilePos*, char vec[24]);
-static bool hookSetPos(void* self, TilePos* tp, char vec[24]) {
-	if (*(bool*)((char*)self + 0xCFB)) return origSetPos(self, tp, vec);
+static bool (*origFixSpawnPos)(Entity*, TilePos*, std::vector<void*> vec);
+static bool hookFixSpawnPos(Entity* self, TilePos* tp, std::vector<void*> vec) {
+	if (self->ready) return origFixSpawnPos(self, tp, vec);
 	tp->y--;
 	return true;
 }
@@ -173,42 +264,80 @@ static void hookUpdateResult(void* self, ItemInstance* ii) {
 	str_convert((void*)((uintptr_t)self + 0xDC), &itemIt->second);
 }
 
-static ItemInstance (*ItemInstanceCons)(int id, int count, int dmg);
+static void (*ItemInstanceCons)(void* self, int id, int count, int dmg);
 static void (*addFurnaceRecipe)(void* self, int input_id, ItemInstance* ii_output);
-static void* (*origFurnaceCons)(void*);
-static void* hookFurnaceCons(void* self) {
-	void* result = origFurnaceCons(self);
-	ItemInstance ii_coal = ItemInstanceCons(263, 1, 0);
-	ItemInstance ii_lapis = ItemInstanceCons(351, 1, 4);
-	ItemInstance ii_redstone = ItemInstanceCons(331, 1, 0);
+static void (*origFurnaceCons)(void*);
+static void hookFurnaceCons(void* self) {
+	origFurnaceCons(self);
+	ItemInstance ii_coal;
+	ItemInstanceCons(&ii_coal, 263, 1, 0);
+	ItemInstance ii_lapis;
+	ItemInstanceCons(&ii_lapis, 351, 1, 4);
+	ItemInstance ii_redstone;
+	ItemInstanceCons(&ii_redstone, 331, 1, 0);
 	addFurnaceRecipe(self, 16, &ii_coal);
 	addFurnaceRecipe(self, 21, &ii_lapis);
 	addFurnaceRecipe(self, 73, &ii_redstone);
-	return result;
 }
 
-static bool isFlat = false;
-static int (*origCreateGenerator)(void*, void*, int);
-static int hookCreateGenerator(void* retPtr, void* self, int type) {
-	if (type == 2) isFlat = true;
-	else isFlat = false;
-	return origCreateGenerator(retPtr, self, type);
+static int (*getSeed)(void* self);
+static void (*villageCons)(void* self);
+static void (*villageDestr)(void* self);
+static void (*biomeSourceCons)(void* self, int seed, int gentype);
+static void (*tileSourceDestr)(void* self);
+static char* villageFeature = nullptr;
+static char biomeSource[48] = {0};
+static char tileSourceVillageMobs[76] = {0};
+static void* levelPtr = nullptr;
+#if defined(__i386__)
+typedef struct { void* ptr; } GeneratorResult;
+static GeneratorResult (*origCreateGenerator)(void* self, int type);
+static GeneratorResult hookCreateGenerator(void* self, int type) {
+	if (config["save_all_chunks"]) *(bool*)(handle->base + 0x1176310) = false;
+#else
+	static void (*origCreateGenerator)(void* retPtr, void* self, int type);
+	static void hookCreateGenerator(void* retPtr, void* self, int type) {
+	if (config["save_all_chunks"]) *(bool*)(handle->base + 0xF6BD20) = false;
+#endif
+	levelPtr = self;
+	memset(tileSourceVillageMobs, 0, 76);
+	if (type == 2) {
+		isFlat = true;
+
+		if (villageFeature) villageDestr(villageFeature);
+		villageFeature = (char*)calloc(48, 1);
+		villageCons(villageFeature);
+
+		uint32_t seed = getSeed(self);
+		memset(biomeSource, 0, 48);
+		biomeSourceCons(biomeSource, seed, 2);
+	} else isFlat = false;
+#if defined(__i386__)
+	return origCreateGenerator(self, type);
+#else
+	origCreateGenerator(retPtr, self, type);
+#endif
 }
 
 static bool (*origTerrainSave)(void*, int);
 static bool hookTerrainSave(void* self, int lastSavedVersion) {
+#if defined(__i386__)
+	int* lastModifiedVersion = (int*)((char*)self + 0x14F38);
+#else
 	int* lastModifiedVersion = (int*)((char*)self + 0x14F3C);
+#endif
 	if (((*lastModifiedVersion < -1000000 && !isFlat) || *lastModifiedVersion >= lastSavedVersion) && *(bool*)((char*)self + 0x24) == false) return true;
 	return false;
 }
 
-static void (*origSaveDirtyChunks)(void*);
-static void hookSaveDirtyChunks(void* self) {}
-
 static void (*origChunkSetSaved)(void*);
 static void hookChunkSetSaved(void* self) {
 	origChunkSetSaved(self);
-	if (!isFlat && (uintptr_t)__builtin_return_address(0) - handle->base == (v0_11_1_2 ? 0x17F58D : 0x2C813F)) *(int*)((char*)self + 0x14F3C) = -1000000;
+#if defined(__i386__)
+	if (!isFlat && (uintptr_t)__builtin_return_address(0) - handle->base ==  0x17ED6F) *(int*)((char*)self + 0x14F38) = -1000000;
+#else
+	if (!isFlat && (uintptr_t)__builtin_return_address(0) - handle->base ==  0x17F58D) *(int*)((char*)self + 0x14F3C) = -1000000;
+#endif
 }
 
 static std::vector<void*> tickedRideables;
@@ -231,31 +360,30 @@ static void hookEntityTick(void* self, void* ts) {
 }
 
 static void (*updatePlayerSource)(void* self, float* coords, float val);
-static void (*origBedUse)(void*, void*, int, int, int);
-static void hookBedUse(void* self, void* player, int x, int y, int z) {
-	updatePlayerSource(*(void**)((char*)player + 0xCC4), (float*)((char*)player + 24), 3.0f);
+static void (*origBedUse)(void*, Entity*, int, int, int);
+static void hookBedUse(void* self, Entity* player, int x, int y, int z) {
+	updatePlayerSource(player->playerChunkSource, &player->x, 3.0f);
 	origBedUse(self, player, x, y, z);
 }
 
-static void* (*getPlayerByGuid)(void* self, void* guid);
+static Entity* (*getPlayerByGuid)(void* self, void* guid);
 static void (*redistributePacket)(void* self, void* packet, void* guid);
 static void (*origServerPlayerMoveHandler)(void*, void*, void*);
 static void hookServerPlayerMoveHandler(void* self, void* guid, void* packet) {
-	void* player = getPlayerByGuid(self, guid);
+	Entity* player = getPlayerByGuid(self, guid);
 	if (player != nullptr) {
-		void* ridingOn = *(void**)((char*)player + 0xFC);
-		if (ridingOn) {
-			*(float*)((char*)player + 0x15C) = *(float*)((char*)packet + 0x2C);
+		if (player->riding) {
+			player->rotationYawHead = *(float*)((char*)packet + 0x2C);
 			float newPitch = *(float*)((char*)packet + 0x24);
-			if (newPitch != *(float*)((char*)player + 0x58)) {
-				*(float*)((char*)player + 3040) = newPitch;
-				*(int*)((char*)player + 3048) = 3;
+			if (newPitch != player->rotationPitch) {
+				player->interpolatorPitch = newPitch;
+				player->interpolatorSteps = 3;
 			}
-			if (*(void**)ridingOn != boatPtr) {
+			if (*(void**)player->riding != boatPtr) {
 				float newYaw = *(float*)((char*)packet + 0x28);
-				if (newYaw != *(float*)((char*)player + 0x54)) {
-					*(float*)((char*)player + 3044) = newYaw;
-					*(int*)((char*)player + 3048) = 3;
+				if (newYaw != player->rotationYaw) {
+					player->interpolatorYaw = newYaw;
+					player->interpolatorSteps = 3;
 				}
 			}
 			redistributePacket(self, packet, guid);
@@ -264,256 +392,1134 @@ static void hookServerPlayerMoveHandler(void* self, void* guid, void* packet) {
 }
 
 static void* serverPlayerPtr;
-static void (*origInterpolatorTick)(void*, void*);
-static void hookInterpolatorTick(void* self, void* entity) {
+static void (*origInterpolatorTick)(void*, Entity*);
+static void hookInterpolatorTick(void* self, Entity* entity) {
 	void* vtable = *(void**)entity;
 	if (vtable == minecartPtr) return;
-	if (vtable == serverPlayerPtr && *(bool*)((char*)entity + 0xFC)) {
-		memcpy(self, (char*)entity + 24, 12);
+	if (vtable == serverPlayerPtr && entity->riding) {
+		memcpy(self, &entity->x, 12);
 	}
 	origInterpolatorTick(self, entity);
 }
 
-static void* localPlayerPtr;
-static void (*origWalkingAnim)(void*);
-static void hookWalkingAnim(void* self) {
-	void* vtable = *(void**)self;
-	if (vtable == localPlayerPtr && *(bool*)((char*)self + 3197)) {
-		float* yMot = (float*)((char*)self + 76);
-		if (*yMot > 0.0f && *yMot < 0.05f) {
-			float yMotSave = *yMot;
-			*yMot = 0.0f;
-			origWalkingAnim(self);
-			*yMot = yMotSave;
-			return;
+static Entity* (*getPlayerByID)(void* self, uint64_t id, bool flag);
+static int (*origClientHandlePlayerMove)(void*, void*, void*);
+static int hookClientHandlePlayerMove(void* self, void* guid, void* packet) {
+	if (*((char*)packet + 0x30) == 2) {
+		void* level = *(void**)((char*)self + 0x20);
+		Entity* player = getPlayerByID(level, *(uint64_t*)((char*)packet + 0x10), false);
+		if (player) player->rotationYaw = *(float*)((char*)packet + 0x28);
+	}
+	return origClientHandlePlayerMove(self, guid, packet);
+}
+
+struct GlyphQuad {
+	float x, y;
+	float screenSize;
+	float uvSpan;
+	float rawU0, rawV0;
+	int italic;
+	Color color;
+};
+
+static std::vector<int32_t>* wideCharVec;
+static float wideCyrillicWidths[256] = {6, 6, 7, 6, 6, 6, 4, 4, 6, 8, 8, 7, 6, 6, 6, 6,
+	6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 6, 6, 7, 7, 7, 6, 6, 7, 6,
+	6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 6, 6, 7, 6,
+	6, 6, 6, 6, 6, 6, 2, 4, 6, 8, 8, 6, 6, 6, 6, 6, 8, 6, 7, 7, 7, 7, 6, 6, 8, 8, 6, 6, 8, 8, 6, 6,
+	6, 6, 6, 6, 7, 7, 7, 7, 9, 9, 6, 6, 8, 8, 8, 6, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7, 6, 6,
+	6, 6, 7, 7, 6, 6, 7, 7, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 7, 7, 6, 6, 6, 6, 6, 6,
+	6, 6, 7, 7, 8, 7, 7, 7, 6, 6, 6, 6, 7, 7, 7, 7, 2, 6, 6, 6, 6, 7, 7, 6, 6, 7, 7, 6, 6, 7, 7, 2,
+	6, 6, 6, 6, 8, 8, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+	6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 6, 6};
+
+static bool default_char = false;
+static float (*origBuildChar)(void*, std::vector<GlyphQuad>*, int, Color*, bool, float, float, bool);
+static float hookBuildChar(void* self, std::vector<GlyphQuad>* quads, int code, Color* color, bool italic, float x, float y, bool thin) {
+	if (code == 0x20) return 4.0f;
+	GlyphQuad q;
+	float advance;
+
+	if ((code >= 0x200) || thin) {
+		char* glyphs = *(char**)((char*)self + 0x8A8);
+		char thing = *(char*)((char*)glyphs + code) & 0x0F;
+		char high = thing >> 4;
+		char low  = (thing & 0xF);
+		q.rawU0 = (float)((code & 0xF) * 16);
+		q.rawV0 = (float)(((code >> 4) & 0xF) * 16);
+		advance = (low - high) / 2 + 1;
+		default_char = false;
+	} else {
+		q.rawU0 = (float)((code % 16) * 16);
+		q.rawV0 = (float)((code / 16) * 16);
+		advance = code < 0x100 ? *(float*)((char*)self + 0x4A8 + code * 4) : wideCyrillicWidths[code - 0x100];
+		default_char = true;
+	}
+
+	q.x = x;
+	q.y = y;
+	q.screenSize = 8.0f;
+	q.uvSpan = 15.99f;
+	q.italic = italic;
+	q.color = *color;
+
+	quads->push_back(q);
+	return advance;
+}
+
+static void (*origAppendGlyph)(void*, float, float, float, float, float);
+static void hookAppendGlyph(void* self, float a, float b, float c, float d, float e) {
+	uintptr_t addr = (uintptr_t)__builtin_return_address(0) - handle->base;
+#if defined(__i386__)
+	if (default_char && addr > 0x18BA40 && addr < 0x18BD4D) {
+#else
+	if (default_char && addr > 0x18878C && addr < 0x18891A) {
+#endif
+		origAppendGlyph(self, a, b, c, d, e * 0.5f);
+	}
+	else origAppendGlyph(self, a, b, c, d, e);
+}
+
+static int (*origGetCharWidth)(void*, int, bool);
+static int hookGetCharWidth(void* self, int code, bool thin) {
+	if (code >= 0x400 && code <= 0x4ff && !thin) return wideCyrillicWidths[code - 0x400];
+	if (thin) {
+		if (code == 32) return 4;
+		char* glyphs = *(char**)((char*)self + 0x8A8);
+		char thing = *(char*)((char*)glyphs + code) & 0x0F;
+		char highNibble = thing >> 4;
+		char lowNibble  = (thing & 0xF);
+		return (lowNibble - highNibble) / 2 + 1;
+	}
+	return origGetCharWidth(self, code, thin);
+}
+
+static Entity* (*getLocalPlayer)(void* self);
+#if defined(__i386__)
+struct Vec3 { float a; float b; float c; };
+static Vec3 (*origGetFisherPosExtrapolated)(Entity*, float);
+static Vec3 hookGetFisherPosExtrapolated(Entity* self, float a) {
+	if ((uintptr_t)__builtin_return_address(0) - handle->base == 0x351A0E) {
+		Entity* localPlayer = getLocalPlayer(self->level);
+		return origGetFisherPosExtrapolated(localPlayer, a);
+	} else origGetFisherPosExtrapolated(self, a);
+}
+#else
+static void (*origGetFisherPosExtrapolated)(void* out, Entity*, float);
+static void hookGetFisherPosExtrapolated(void* out, Entity* self, float a) {
+	if ((uintptr_t)__builtin_return_address(0) - handle->base == 0x2A6929) {
+		Entity* localPlayer = getLocalPlayer(self->level);
+		origGetFisherPosExtrapolated(out, localPlayer, a);
+	} else origGetFisherPosExtrapolated(out, self, a);
+}
+#endif
+
+static void* fishingHookPtr;
+static Entity* (*getFisher)(Entity* self);
+static void* villagerPtr;
+static int (*getProfession)(Entity* self);
+static void (*setProfession)(Entity* self, int profession);
+static int (*origEntityAssignData)(void*, void*, Entity*);
+static int hookEntityAssignData(void* self, void* a, Entity* entity) {
+	int res = origEntityAssignData(self, a, entity);
+	void* vtable = *(void**)entity;
+	if (vtable == fishingHookPtr) {
+		Entity* fisher = getFisher(entity);
+		if (fisher) fisher->fishing_hook = entity;
+	} else if (vtable == villagerPtr) setProfession(entity, getProfession(entity));
+	return res;
+}
+
+static const char* new_splashes[] = {"Now supports åäö!", "Jag känner en bot!", "Déjà vu!", "From the streets of Södermalm!", "Cooler than Spock!",
+	"Hobo humping slobo babe!", "The Work of Notch!", "Ceci n'est pas une title screen!", "MAP11 has two names!", nullptr, "Not on Steam!", "Verlet integration!", "Play Minecraft, Watch Topgear, Get Pig!"};
+static const char* splashes[323];
+
+static void (*origProgressMessage)(void*);
+static void hookProgressMessage(void* self) {
+#if defined(__i386__)
+	int* flag = (int*)(handle->base + 0x1172660);
+#else
+	int* flag = (int*)(handle->base + 0xF28AE0);
+#endif
+	if (*flag) {
+		*flag = 0;
+		for (int i = 0; i < 5; i++) {
+		#if defined(__i386__)
+			std::string* str = (std::string*)(handle->base + 0x1171BF0 + i * 4);
+		#else
+			std::string* str = (std::string*)(handle->base + 0xF28AA8 + i * 4);
+		#endif
+			str->std::string::~string();
 		}
 	}
-	origWalkingAnim(self);
+	origProgressMessage(self);
 }
 
-static void (*origServerStart)(void*, int, int);
-static void hookServerStart(void* self, int port, int max) {
-	origServerStart(self, port, 50);
+static int (*setTime)(void* self, long time);
+static int (*origDayCycleSwitch)(void*, bool);
+static int hookDayCycleSwitch(void* self, bool active) {
+#if defined(__i386__)
+	if (!active && *(int*)((char*)self + 0xAC4 + 0x60) == -1) {
+		long timeSave = *(long*)((char*)self + 0xAC4 + 0x2C);
+#else
+	if (!active && *(int*)((char*)self + 0xAC8 + 0x60) == -1) {
+		long timeSave = *(long*)((char*)self + 0xAC8 + 0x2C);
+#endif
+		setTime(self, 5000);
+		int res = origDayCycleSwitch(self, active);
+		setTime(self, timeSave);
+		return res;
+	}
+	return origDayCycleSwitch(self, active);
 }
 
-static const char* path = "/storage/emulated/0/games/com.mojang/minecraftpe/better011.txt";
-static bool gravel_paths = true;
-static bool no_skinpacks = true;
-static bool cant_shovelpaths = true;
-static bool faster_boats = true;
-static bool zombies_nofleshdrop = true;
-static bool inedible_flesh = true;
-static bool rawchicken_nohunger = true;
-static bool no_babysquids = true;
-static bool no_ande_dior_gran = true;
-static bool no_ande_dior_gran_recipes = true;
-static bool entity_lighting_fix = true;
-static bool teleportup_fix = true;
-static bool furnace_descs = true;
-static bool more_smeltable_ores = true;
-static bool mushislands_fix = true;
-static bool save_all_chunks = true;
-static bool no_babyzombies = true;
-static bool minecartboat_stutter_fix = true;
-static bool bedkick_fix = true;
-static bool minecartboat_mp_fix = true;
-static bool flyanimation_fix = true;
-static int maxplayers = 5;
-static int port = 19132;
+static int (*origFlatLoadChunk)(void*, void*);
+static int hookFlatLoadChunk(void* self, void* chunk) {
+	int res = origFlatLoadChunk(self, chunk);
+	*(void**)((char*)chunk + 0x28) = self;
+	return res;
+}
 
-JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
-{
+struct ChunkPos {
+	int x;
+	int z;
+};
+
+struct Random {
+	uint32_t pad;
+	uint32_t seedRaw;
+	uint32_t mt[624];
+	uint32_t mti;
+	bool flag;
+};
+
+static void seed_random(Random* rng, uint32_t seed) {
+	uint32_t* mt = (uint32_t*)((char*)rng + 0xC);
+	mt[0] = seed;
+
+	uint32_t prev = seed;
+	for (uint32_t i = 1; i < 624; i++) {
+		uint32_t x = prev ^ (prev >> 30);
+		uint32_t val = 0x6C078965u * x + i;
+		mt[i] = val;
+		prev = val;
+	}
+
+	*(uint32_t*)((char*)rng + 0x9C4) = 624;
+	*(uint8_t*)((char*)rng + 0x9C8) = 0;
+	*(uint32_t*)((char*)rng + 0x8) = seed;
+}
+
+static void* postProcessingManager;
+#if defined(__i386__)
+static ChunkPos (*tryLock)(void* self, void* chunkPos);
+#else
+static void (*tryLock)(void* out, void* self, void* chunkPos);
+#endif
+static void (*releaseLocked)(void* self, void* chunkPos);
+static void* (*getChunk)(void* self, ChunkPos* chunkPos);
+static void (*tileSourceCons)(void* self, void* level, void* chunkSource, bool a, bool b);
+static int (*largeFeatureApply)(void* self, void* chunkSource, void* chunk, void* biomeSource, Random* rand);
+static int (*genRand32)(void* self);
+
+static bool (*origStructurePostProcessMobs)(void*, void*, int, int, Random*);
+static bool hookStructurePostProcessMobs(void* self, void* tileSource, int x, int z, Random* rng) {
+	if (isFlat || config["villagers_spawn_fix"]) return false;
+	return origStructurePostProcessMobs(self, tileSource, x, z, rng);
+}
+
+static bool (*origStructurePostProcess)(void*, void*, Random*, int, int);
+static bool hookStructurePostProcess(void* self, void* tileSource, Random* rng, int x, int z) {
+	bool res = origStructurePostProcess(self, tileSource, rng, x, z);
+	if (res && (isFlat || config["villagers_spawn_fix"])) {
+		if (!*(int*)tileSourceVillageMobs) {
+		#if defined(__i386__)
+			memcpy(tileSourceVillageMobs, *(void**)((char*)levelPtr + 2900), 76);
+		#else
+			memcpy(tileSourceVillageMobs, *(void**)((char*)levelPtr + 2908), 76);
+		#endif
+			tileSourceVillageMobs[8] = true;
+		}
+		origStructurePostProcessMobs(self, tileSourceVillageMobs, x * 16, z * 16, rng);
+	}
+	return res;
+}
+
+static bool hookFlatPostProcess(void* self, void* chunkViewSource) {
+	ChunkPos start;
+	start.x = *(int*)((char*)chunkViewSource + 0x58) + 1;
+	start.z = *(int*)((char*)chunkViewSource + 0x60) + 1;
+	void* chunk = getChunk(chunkViewSource, &start);
+	ChunkPos pos = *(ChunkPos*)((char*)chunk + 0x1C);
+
+#if defined(__i386__)
+	ChunkPos locked = tryLock(postProcessingManager, &pos);
+#else
+	ChunkPos locked;
+	tryLock(&locked, postProcessingManager, &pos);
+#endif
+	if (locked.x == -2147483648 && locked.z == -2147483648) return false;
+
+	char tileSource[76];
+	tileSourceCons(tileSource, levelPtr, chunkViewSource, false, true);
+
+	Random rng;
+	largeFeatureApply(villageFeature, self, chunk, biomeSource, &rng);
+
+	memset(&rng, 0, sizeof(rng));
+	uint32_t seed = getSeed(levelPtr);
+	seed_random(&rng, seed);
+	uint32_t a = ((genRand32(&rng) >> 2) << 1) + 1;
+	uint32_t b = ((genRand32(&rng) >> 2) << 1) + 1;
+	int32_t hash = pos.x * (int32_t)a + pos.z * (int32_t)b;
+	uint32_t finalSeed = (uint32_t)(hash ^ (int32_t)seed);
+	seed_random(&rng, finalSeed);
+	hookStructurePostProcess(villageFeature, tileSource, &rng, pos.x, pos.z);
+
+	tileSourceDestr(tileSource);
+	releaseLocked(postProcessingManager, &pos);
+	return true;
+}
+
+static int (*origGetVillageHeight)(void*, void*, void*);
+static int hookGetVillageHeight(void* self, void* tileSource, void* boundingBox) {
+	if (isFlat) return 4;
+	return origGetVillageHeight(self, tileSource, boundingBox);
+}
+
+static bool (*origVillageBiomeAllowed)(void*, int, int, int, void*);
+static bool hookVillageBiomeAllowed(void* self, int x, int z, int radius, void* allowed) {
+	if (isFlat) return true;
+	return origVillageBiomeAllowed(self, x, z, radius, allowed);
+}
+
+static int (*origMobCheckDespawn)(void*, Entity*);
+static int hookMobCheckDespawn(void* self, Entity* player) {
+	if (player && (int)player->y == 130) {
+		char player_substitute[0x24];
+		memcpy(player_substitute + 0x18, &player->x, 12);
+		memcpy(player_substitute + 0x1c, (char*)self + 0x1c, 4);
+		return origMobCheckDespawn(self, (Entity*)player_substitute);
+	}
+	return origMobCheckDespawn(self, player);
+}
+
+static int particle_data = 0;
+static void (*origParticleInstance)(void*, char, void*, void*, int);
+static void hookParticleInstance(void* self, char type, void* vec3, void* vec3_2, int id) {
+#if defined(__i386__)
+	if (type == 9 && id != particle_data) {
+#else
+	if (type == 1 && id != particle_data) {
+#endif
+		auto deq = (std::deque<void*>*)((char*)self + 0x28 * type);
+		deq->clear();
+		particle_data = id;
+	}
+	origParticleInstance(self, type, vec3, vec3_2, id);
+}
+
+static void (*invLinkItem)(void* self, int one, int two);
+static void (*origLinkEmptySlot)(void*, int);
+static void hookLinkEmptySlot(void* self, int slot) {
+	if (*((char*)self + 0x1c)) invLinkItem(self, slot - 9, slot);
+	else origLinkEmptySlot(self, slot);
+}
+
+static int (*getItemInstanceMax)(ItemInstance* self);
+static void (*origSlotSetItem)(void*, int, ItemInstance*);
+static void hookSlotSetItem(void* self, int slot, ItemInstance* ii) {
+#if defined(__i386__)
+	if ((uintptr_t)__builtin_return_address(0) - handle->base == 0x32D6AF) ii->count = getItemInstanceMax(ii);
+#else
+	if ((uintptr_t)__builtin_return_address(0) - handle->base == 0x28DE6F) ii->count = getItemInstanceMax(ii);
+#endif
+	origSlotSetItem(self, slot , ii);
+}
+
+static void (*origInvSetup)(void*);
+static void hookInvSetup(void* self) {
+	bool* creative = (bool*)((char*)self + 0x1c);
+	if (*creative) {
+		std::vector<void*>* items = (std::vector<void*>*)((char*)self + 0x10);
+		origInvSetup(self);
+		if (config["unrestrained_creative"]) items->resize(45);
+		if (config["creative_no_start_items"]) std::fill(items->begin() + 9, items->begin() + 18, nullptr);
+	} else origInvSetup(self);
+}
+
+static std::vector<ItemInstance>* creativeItems;
+static void (*origAddCreativeItems)(void*);
+static void hookAddCreativeItems(void* self) {
+	void* flint = *(void**)dlsym(handle, "_ZN4Item5flintE");
+	*(int*)((char*)flint + 56) = 4;
+	ItemInstance ii_temp;
+	ItemInstanceCons(&ii_temp, 330, 1, 0);
+	creativeItems->insert(creativeItems->begin() + 120, ii_temp); // iron door
+	ItemInstanceCons(&ii_temp, 331, 1, 0);
+	creativeItems->insert(creativeItems->begin() + 143, ii_temp); // redstone
+	const int ids[] = {306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 302, 303, 304, 305, 298, 299, 300, 301};
+	for (int i = 19; i >= 0; i--) {
+		ItemInstanceCons(&ii_temp, ids[i], 1, 0);
+		creativeItems->insert(creativeItems->begin() + 261, ii_temp);
+	}
+	const int ids2[] = {264, 265, 266, 388, 280, 281, 287, 288, 318, 334, 337, 353, 336, 405, 406, 339, 340, 262, 352};
+	for (int i = 18; i >= 0; i--) {
+		ItemInstanceCons(&ii_temp, ids2[i], 1, 0);
+		creativeItems->insert(creativeItems->begin() + 174, ii_temp);
+	}
+	ItemInstanceCons(&ii_temp, 263, 1, 1);
+	creativeItems->insert(creativeItems->begin() + 174, ii_temp);
+	ItemInstanceCons(&ii_temp, 263, 1, 0);
+	creativeItems->insert(creativeItems->begin() + 174, ii_temp);
+	creativeItems->erase(creativeItems->begin() + 215, creativeItems->begin() + 217);
+	creativeItems->erase(creativeItems->begin() + 227, creativeItems->begin() + 229);
+	ItemInstanceCons(&ii_temp, 260, 1, 0);
+	creativeItems->at(227) = ii_temp;
+	const int ids3[] = {367, 282, 297, 319, 320, 365, 366, 363, 364, 360, 391, 392, 393, 457, 459, 357, 400, 378, 341, 289, 348};
+	for (int i = 20; i >= 0; i--) {
+		ItemInstanceCons(&ii_temp, ids3[i], 1, 0);
+		creativeItems->insert(creativeItems->begin() + 234, ii_temp);
+	}
+	origAddCreativeItems(self);
+}
+
+static int (*origMoveLevelData)(void*, void*);
+static int hookMoveLevelData(void* self, void* levelData) {
+	int res = origMoveLevelData(self, levelData);
+	*(int*)((char*)self + 0x2c) = *(int*)((char*)levelData + 0x2c);
+	return res;
+}
+
+static ItemInstance* (*getContainerItem)(void* self, int slot);
+static bool (*origSurvivalInvSelect)(void*, int*);
+static bool hookSurvivalInvSelect(void* self, int* slot) {
+	bool res = origSurvivalInvSelect(self, slot);
+	void* client = *(void**)((char*)self + 0x4c);
+#if defined(__i386__)
+	Entity* player = *(Entity**)((char*)client + 0x148);
+#else
+	Entity* player = *(Entity**)((char*)client + 0x14c);
+#endif
+	void* inventory = player->inventory;
+	if (res && *(bool*)((char*)inventory + 0x1c)) {
+		int selected_slot = *(int*)((char*)inventory + 0x20);
+		ItemInstance slot_ii = *getContainerItem(inventory, *slot);
+		ItemInstance* selected_ii = getContainerItem(inventory, selected_slot + 9);
+		origSlotSetItem(inventory, *slot, selected_ii);
+		origSlotSetItem(inventory, selected_slot + 9, &slot_ii);
+		invLinkItem(inventory, selected_slot, selected_slot + 9);
+		invLinkItem(inventory, *slot - 9, *slot);
+	}
+	return res;
+}
+
+static int (*getSlimeSize)(void* self);
+static int hookSlimeDropLoot(void* self) {
+	if (getSlimeSize(self) == 1) return 341;
+	return 0;
+}
+
+static bool (*isEmptyTile)(void* self, int x, int y, int z);
+#if defined(__i386__)
+static Tile (*getTile)(void* self, int x, int y, int z);
+#else
+static void (*getTile)(void* out, void* self, int x, int y, int z);
+#endif
+static int (*origCarpetCanSurvive)(void*, void*, int, int, int);
+static int hookCarpetCanSurvive(void* self, void* tileSource, int x, int y, int z) {
+	if (isEmptyTile(tileSource, x, y - 1, z)) {
+	#if defined(__i386__)
+		Tile tile = getTile(tileSource, x, y, z);
+	#else
+		Tile tile;
+		getTile(&tile, tileSource, x, y, z);
+	#endif
+		if (*((char*)self + 68) != *(char*)&tile) return false;
+	}
+	return origCarpetCanSurvive(self, tileSource, x, y, z);
+}
+
+static bool (*isEntityChunkLoaded)(void* self, TilePos* tilePos1, TilePos* tilePos2);
+static void (*entitySetPos)(Entity* self, void* vec3);
+static void (*origInterpolatorLerpTo)(void*, void*, void*, int);
+static void hookInterpolatorLerpTo(void* self, void* vec3, void* vec2, int var) {
+	Entity* mob;
+#if defined(__i386__)
+	if (*(void**)((char*)self - 0x178) == boatPtr) mob = (Entity*)((char*)self - 0x178);
+	else if (*(void**)((char*)self - 0x148) == minecartPtr) mob = (Entity*)((char*)self - 0x148);
+	else mob = (Entity*)((char*)self - 0xBD0);
+#else
+	if (*(void**)((char*)self - 0x180) == boatPtr) mob = (Entity*)((char*)self - 0x180);
+	else if (*(void**)((char*)self - 0x14C) == minecartPtr) mob = (Entity*)((char*)self - 0x14C);
+	else mob = (Entity*)((char*)self - 0xBD4);
+#endif
+	TilePos tilePos1;
+	tilePos1.x = *(float*)((char*)mob + 144);
+	tilePos1.y = *(float*)((char*)mob + 148);
+	tilePos1.z = *(float*)((char*)mob + 152);
+	TilePos tilePos2;
+	tilePos2.x = *(float*)((char*)mob + 156);
+	tilePos2.y = *(float*)((char*)mob + 160);
+	tilePos2.z = *(float*)((char*)mob + 164);
+	if (isEntityChunkLoaded(mob->tileSource, &tilePos1, &tilePos2)) origInterpolatorLerpTo(self, vec3, vec2, var);
+	else entitySetPos(mob, vec3);
+}
+
+static char* directionFacing = nullptr;
+static int* directionOpposite = nullptr;
+static void (*origVillagePlaceBlock)(void*, void*, FullTile*, int, int, int, void*);
+static void hookVillagePlaceBlock(void* self, void* tileSource, FullTile* fullTile, int a, int b, int c, void* boundingBox) {
+	if (fullTile->id == 61) fullTile->data = directionFacing[directionOpposite[*((char*)self + 0x1c)]];
+	origVillagePlaceBlock(self, tileSource, fullTile, a, b, c, boundingBox);
+}
+
+static void (*origRenderHand)(void*, Entity*, float);
+static void hookRenderHand(void* self, Entity* player, float a) {
+	void* model = *(void**)((char*)self + 72);
+	*(bool*)((char*)model + 12) = false;
+	origRenderHand(self, player, a);
+}
+
+static void (*origMobHurt)(Entity*, void*, int);
+static void hookMobHurt(Entity* self, void* entDmgSrc, int a) {
+	origMobHurt(self, entDmgSrc, a);
+	if (self->riding) self->walkSpeed = 0.0f;
+}
+
+static void (*origWalkAnim)(Entity*);
+static void hookWalkAnim(Entity* self) {
+	origWalkAnim(self);
+	if (self->riding) self->walkSpeed = 0.0f;
+}
+
+static void (*origStartRiding)(Entity*, Entity*);
+static void hookStartRiding(Entity* self, Entity* vehicle) {
+	void* vtable = *(void**)self;
+	if (vtable == boatPtr || vtable == minecartPtr) return;
+	origStartRiding(self, vehicle);
+}
+
+static void (*origHostMultiplayer)(void*, int, int);
+static void hookHostMultiplayer(void* self, int, int) {
+	origHostMultiplayer(self, port, maxplayers);
+}
+
+static int (*origServerStart)(void*, std::string);
+static int hookServerStart(void* self, std::string name) {
+	return origServerStart(self, server_name);
+}
+
+static int mod_version = 2;
+#if defined(NINECRAFT)
+static bool mouse_grabbed = false;
+static bool ctrl_pressed = false;
+static Entity** playerPtr = nullptr;
+
+void ninecraft_mod_on_minecraft_grab_mouse(void* minecraft, int version_id) {
+	mouse_grabbed = true;
+}
+
+void ninecraft_mod_on_minecraft_release_mouse(void* minecraft, int version_id) {
+	mouse_grabbed = false;
+}
+
+void ninecraft_mod_on_key_pressed(int key) {
+	if (key == 113) ctrl_pressed = true;
+	if (mouse_grabbed && key == 45) { // q // code taken from ninecraft source
+		Entity* player = *playerPtr;
+		if (player && player->creative && config["unrestrained_creative"]) {
+			void* item_instance = nullptr;
+			item_instance = ((void*(*)(void*))dlsym(handle, "_ZNK9Inventory15getSelectedItemEv"))(player->inventory);
+			if (!item_instance) return;
+			bool is_empty = ((bool(*)(void*))dlsym(handle, "_ZNK12ItemInstance6isNullEv"))(item_instance);
+			if (is_empty) return;
+
+			void* item_instance_copy = ((void*(*)(void*, void*))dlsym(handle, "_ZN12ItemInstance5cloneEPKS_"))(item_instance, NULL);
+			if (!ctrl_pressed) {
+				*(int8_t*)item_instance_copy = 1;
+				*(int8_t*)item_instance -= 1;
+			}
+			if (*(int8_t*)item_instance < 1 || ctrl_pressed) {
+				auto slots_vec = (std::vector<void*>*)((char*)player->inventory + 16);
+				for (int i = 0; i < slots_vec->size(); i++) {
+					if (slots_vec->at(i) == item_instance) {
+						((void(*)(void*, int))dlsym(handle, "_ZN16FillingContainer7releaseEi"))(player->inventory, i);
+						((void(*)(void*, int))dlsym(handle, "_ZN16FillingContainer22compressLinkedSlotListEi"))(player->inventory, i);
+						break;
+					}
+				}
+			}
+			((void(*)(void*, void*, bool))dlsym(handle, "_ZN11LocalPlayer4dropEPK12ItemInstanceb"))(player, item_instance_copy, false);
+		}
+	}
+}
+
+void ninecraft_mod_on_key_released(int key) {
+	if (key == 113) ctrl_pressed = false;
+}
+
+#include <cstdlib>
+void ninecraft_mod_on_minecraft_init(void* minecraft, int version_id) {
+	if (version_id != 48) { // 0.11.1
+		exit(0);
+	}
+	playerPtr = (Entity**)((char*)minecraft + 0x148);
+}
+
+void ninecraft_mod_on_load(void* minecraft_handle, int version_id) {
+	handle = (soinfo2*)minecraft_handle;
+#else
+JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
 	handle = (soinfo2*)dlopen("libminecraftpe.so", RTLD_LAZY);
-	dlerror();
-
+#endif
+	const char* configs[] = {"gravel_paths", "no_skinpacks", "cant_shovelpaths", "faster_boats", "zombies_nofleshdrop", "inedible_flesh",
+		"rawchicken_nohunger", "no_babysquids", "no_ande_dior_gran", "no_ande_dior_gran_recipes", "entity_lighting_fix",
+		"teleportup_fix", "furnace_descs", "more_smeltable_ores", "mushislands_fix", "save_all_chunks", "no_babyzombies",
+		"minecartboat_stutter_fix", "bedkick_fix", "minecartboat_mp_fix", "flyanimation_fix", "wide_cyrillic", "fishing_mp_fix",
+		"removed_splashes", "progressmsg_lang_fix", "alwaysday_mp_fix", "flat_villages", "villagers_spawn_fix", "srvlist_freeze_fix",
+		"flat_survival", "food_particles_fix", "lava_flame_decrease", "unrestrained_creative", "creative_no_start_items",
+		"save_gamemode_change", "slime_loot", "version_change", "carpet_dupe_fix", "invis_entities_fix", "village_furnace_fix", "lang_scroll_fix",
+		"riding_hand_fix", "villager_prof_mp_fix", "riding_walk_anim_fix"
+	};
+	int configs_size = sizeof(configs) / sizeof(configs[0]);
+	int ini_version = ini_getl("", "version", 0, path);
 	FILE* f = fopen(path, "r");
 	if (f) {
 		fclose(f);
-		gravel_paths = ini_getl("", "gravel_paths", 1, path);
-		no_skinpacks = ini_getl("", "no_skinpacks", 1, path);
-		cant_shovelpaths = ini_getl("", "cant_shovelpaths", 1, path);
-		faster_boats = ini_getl("", "faster_boats", 1, path);
-		zombies_nofleshdrop = ini_getl("", "zombies_nofleshdrop", 1, path);
-		inedible_flesh = ini_getl("", "inedible_flesh", 1, path);
-		rawchicken_nohunger = ini_getl("", "rawchicken_nohunger", 1, path);
-		no_babysquids = ini_getl("", "no_babysquids", 1, path);
-		no_ande_dior_gran = ini_getl("", "no_ande_dior_gran", 1, path);
-		no_ande_dior_gran_recipes = ini_getl("", "no_ande_dior_gran_recipes", 1, path);
-		entity_lighting_fix = ini_getl("", "entity_lighting_fix", 1, path);
-		teleportup_fix = ini_getl("", "teleportup_fix", 1, path);
-		furnace_descs = ini_getl("", "furnace_descs", 1, path);
-		more_smeltable_ores = ini_getl("", "more_smeltable_ores", 1, path);
-		mushislands_fix = ini_getl("", "mushislands_fix", 1, path);
-		save_all_chunks = ini_getl("", "save_all_chunks", 1, path);
-		no_babyzombies = ini_getl("", "no_babyzombies", 1, path);
-		minecartboat_stutter_fix = ini_getl("", "minecartboat_stutter_fix", 1, path);
-		bedkick_fix = ini_getl("", "bedkick_fix", 1, path);
-		minecartboat_mp_fix = ini_getl("", "minecartboat_mp_fix", 1, path);
-		flyanimation_fix = ini_getl("", "flyanimation_fix", 1, path);
-		maxplayers = ini_getl("", "maxplayers", 5, path);
+		for (int i = 0; i < configs_size; i++) config[configs[i]] = ini_getl("", configs[i], 1, path);
+		char server_name_c[256];
+		ini_gets("", "server_name", "", server_name_c, 256, path);
+		server_name = server_name_c;
 		port = ini_getl("", "port", 19132, path);
-	} else {
-		ini_putl("", "gravel_paths", 1, path);
-		ini_putl("", "no_skinpacks", 1, path);
-		ini_putl("", "cant_shovelpaths", 1, path);
-		ini_putl("", "faster_boats", 1, path);
-		ini_putl("", "zombies_nofleshdrop", 1, path);
-		ini_putl("", "inedible_flesh", 1, path);
-		ini_putl("", "rawchicken_nohunger", 1, path);
-		ini_putl("", "no_babysquids", 1, path);
-		ini_putl("", "no_ande_dior_gran", 1, path);
-		ini_putl("", "no_ande_dior_gran_recipes", 1, path);
-		ini_putl("", "entity_lighting_fix", 1, path);
-		ini_putl("", "teleportup_fix", 1, path);
-		ini_putl("", "furnace_descs", 1, path);
-		ini_putl("", "more_smeltable_ores", 1, path);
-		ini_putl("", "mushislands_fix", 1, path);
-		ini_putl("", "save_all_chunks", 1, path);
-		ini_putl("", "no_babyzombies", 1, path);
-		ini_putl("", "minecartboat_stutter_fix", 1, path);
-		ini_putl("", "bedkick_fix", 1, path);
-		ini_putl("", "minecartboat_mp_fix", 1, path);
-		ini_putl("", "flyanimation_fix", 1, path);
-		ini_putl("", "maxplayers", 5, path);
-		ini_putl("", "port", 19132, path);
+		maxplayers = ini_getl("", "maxplayers", 5, path);
+		if (ini_version != mod_version) {
+			ini_version = -1;
+			std::remove(path);
+		}
+	}
+	if (ini_version != mod_version) {
+		ini_putl("", "version", mod_version, path);
+		for (int i = 0; i < configs_size; i++) {
+			if (ini_version == -1) ini_putl("", configs[i], config[configs[i]], path);
+			else {
+				config[configs[i]] = true;
+				ini_putl("", configs[i], 1, path);
+			}
+		}
+		ini_puts("", "server_name", server_name.c_str(), path);
+		ini_putl("", "port", port, path);
+		ini_putl("", "maxplayers", maxplayers, path);
 	}
 
 	squidPtr = (void*)((uintptr_t)dlsym(handle, "_ZTV5Squid") + 8);
 	minecartPtr = (void*)((uintptr_t)dlsym(handle, "_ZTV16MinecartRideable") + 8);
 	boatPtr = (void*)((uintptr_t)dlsym(handle, "_ZTV4Boat") + 8);
 	serverPlayerPtr = (void*)((uintptr_t)dlsym(handle, "_ZTV12ServerPlayer") + 8);
-	localPlayerPtr = (void*)((uintptr_t)dlsym(handle, "_ZTV11LocalPlayer") + 8);
-
-	if ((uintptr_t)squidPtr - handle->base == 0x407678) v0_11_1_2 = true;
-	else v0_11_1_1 = true;
+	fishingHookPtr = (void*)((uintptr_t)dlsym(handle, "_ZTV11FishingHook") + 8);
+	villagerPtr = (void*)((uintptr_t)dlsym(handle, "_ZTV8Villager") + 8);
+	postProcessingManager = (void*)((uintptr_t)dlsym(handle, "_ZN21PostprocessingManager8instanceE"));
+	creativeItems = (std::vector<ItemInstance>*)((uintptr_t)dlsym(handle, "_ZN23CreativeInventoryScreen5itemsE"));
+	directionFacing = (char*)((uintptr_t)dlsym(handle, "_ZN9Direction16DIRECTION_FACINGE"));
+	directionOpposite = (int*)((uintptr_t)dlsym(handle, "_ZN9Direction18DIRECTION_OPPOSITEE"));
 
 	getCurLanguage = (std::string*(*)())(dlsym(handle, "_ZN4I18n18getCurrentLanguageEv"));
 	getItemInstanceId = (int(*)(ItemInstance*))(dlsym(handle, "_ZNK12ItemInstance5getIdEv"));
-	ItemInstanceCons = (ItemInstance(*)(int, int, int))(dlsym(handle, "_ZN12ItemInstanceC1Eiii"));
+	ItemInstanceCons = (void(*)(void*, int, int, int))(dlsym(handle, "_ZN12ItemInstanceC1Eiii"));
 	addFurnaceRecipe = (void(*)(void*, int, ItemInstance*))(dlsym(handle, "_ZN14FurnaceRecipes16addFurnaceRecipeEiRK12ItemInstance"));
 	updatePlayerSource = (void(*)(void*, float*, float))(dlsym(handle, "_ZN17PlayerChunkSource8centerAtERK4Vec3f"));
-	getPlayerByGuid = (void*(*)(void*, void*))(dlsym(handle, "_ZN20ServerNetworkHandler9getPlayerERKN6RakNet10RakNetGUIDE"));
+	getPlayerByGuid = (Entity*(*)(void*, void*))(dlsym(handle, "_ZN20ServerNetworkHandler9getPlayerERKN6RakNet10RakNetGUIDE"));
 	redistributePacket = (void(*)(void*, void*, void*))(dlsym(handle, "_ZN20ServerNetworkHandler18redistributePacketEP6PacketRKN6RakNet10RakNetGUIDE"));
+	getLocalPlayer = (Entity*(*)(void*))(dlsym(handle, "_ZN5Level14getLocalPlayerEv"));
+	getFisher = (Entity*(*)(Entity*))(dlsym(handle, "_ZN11FishingHook8getOwnerEv"));
+	setTime = (int(*)(void*, long))(dlsym(handle, "_ZN5Level7setTimeEl"));
+	releaseLocked = (void(*)(void*, void*))(dlsym(handle, "_ZN21PostprocessingManager8_releaseERK8ChunkPos"));
+	getChunk = (void*(*)(void*, ChunkPos*))(dlsym(handle, "_ZN15ChunkViewSource16getExistingChunkERK8ChunkPos"));
+	tileSourceCons = (void(*)(void*, void*, void*, bool, bool))(dlsym(handle, "_ZN10TileSourceC1ER5LevelR11ChunkSourcebb"));
+	tileSourceDestr = (void(*)(void*))(dlsym(handle, "_ZN10TileSourceD1Ev"));
+	getSeed = (int(*)(void*))(dlsym(handle, "_ZN5Level7getSeedEv"));
+	villageCons = (void(*)(void*))(dlsym(handle, "_ZN14VillageFeatureC1Ev"));
+	villageDestr = (void(*)(void*))(dlsym(handle, "_ZN14VillageFeatureD0Ev"));
+	biomeSourceCons = (void(*)(void*, int, int))(dlsym(handle, "_ZN11BiomeSourceC1Ej13GeneratorType"));
+	largeFeatureApply = (int(*)(void*, void*, void*, void*, Random*))(dlsym(handle, "_ZN12LargeFeature5applyEP11ChunkSourceR10LevelChunkP11BiomeSourceR6Random"));
+	genRand32 = (int(*)(void*))(dlsym(handle, "_ZN6Random13genrand_int32Ev"));
+	invLinkItem = (void(*)(void*, int, int))(dlsym(handle, "_ZN16FillingContainer8linkSlotEii"));
+	getItemInstanceMax = (int(*)(ItemInstance*))(dlsym(handle, "_ZNK12ItemInstance15getMaxStackSizeEv"));
+	getContainerItem = (ItemInstance*(*)(void*, int))(dlsym(handle, "_ZNK16FillingContainer7getItemEi"));
+	getSlimeSize = (int(*)(void*))(dlsym(handle, "_ZNK5Slime12getSlimeSizeEv"));
+	isEmptyTile = (bool(*)(void*, int, int, int))(dlsym(handle, "_ZN10TileSource11isEmptyTileEiii"));
+#if defined(__i386__)
+	tryLock = (ChunkPos(*)(void*, void*))(dlsym(handle, "_ZN21PostprocessingManager7tryLockERK8ChunkPos"));
+	getTile = (Tile(*)(void*, int, int, int))(dlsym(handle, "_ZN10TileSource7getTileEiii"));
+#else
+	tryLock = (void(*)(void*, void*, void*))(dlsym(handle, "_ZN21PostprocessingManager7tryLockERK8ChunkPos"));
+	getTile = (void(*)(void*, void*, int, int, int))(dlsym(handle, "_ZN10TileSource7getTileEiii"));
+#endif
+	isEntityChunkLoaded = (bool(*)(void*, TilePos*, TilePos*))(dlsym(handle, "_ZN10TileSource11hasChunksAtERK7TilePosS2_"));
+	entitySetPos = (void(*)(Entity*, void*))(dlsym(handle, "_ZN6Entity6setPosERK4Vec3"));
+	getPlayerByID = (Entity*(*)(void*, uint64_t, bool))(dlsym(handle, "_ZN16MultiPlayerLevel9getEntityE14EntityUniqueIDb"));
+	getProfession = (int(*)(Entity*))(dlsym(handle, "_ZN8Villager13getProfessionEv"));
+	setProfession = (void(*)(Entity*, int))(dlsym(handle, "_ZN8Villager13setProfessionEi"));
 
-	if (gravel_paths) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN12VillagePiece10biomeBlockE8FullTile") | 1),
-					(void*)hookPlaceBlock, (void**)&origPlaceBlock);
+	if (config["gravel_paths"] || config["flat_villages"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN12VillagePiece10biomeBlockE8FullTile") | THUMB_BIT),
+				(void*)hookVillageBiomeBlock, (void**)&origVillageBiomeBlock);
 
-	if (no_skinpacks) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN14SkinRepositoryC1ER9GameStoreR8TexturesRKSs") | 1),
-					(void*)hookSkinRepo, (void**)&origSkinRepo);
+	if (config["no_skinpacks"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN14SkinRepositoryC1ER9GameStoreR8TexturesRKSs") | THUMB_BIT),
+		(void*)hookSkinRepo, (void**)&origSkinRepo);
 
-	if (cant_shovelpaths) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN10ShovelItem5useOnEP12ItemInstanceP6Playeriiiafff") | 1),
-					(void*)hookShovelUseOn, (void**)&origShovelUseOn);
+	if (config["cant_shovelpaths"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN10ShovelItem5useOnEP12ItemInstanceP6Playeriiiafff") | THUMB_BIT),
+				(void*)hookShovelUseOn, (void**)&origShovelUseOn);
 
-	if (faster_boats) {
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN4Boat12_paddleForceE4Side") | 1),
+	if (config["faster_boats"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN4Boat12_paddleForceE4Side") | THUMB_BIT),
 					(void*)hookPaddleForce, (void**)&origPaddleForce);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN4Boat14_addPaddleTimeE4Sidef") | 1),
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN4Boat14_addPaddleTimeE4Sidef") | THUMB_BIT),
 					(void*)hookAddPaddleTime, (void**)&origAddPaddleTime);
 	}
 
-	if (zombies_nofleshdrop) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN6Zombie12getDeathLootEv") | 1),
-					(void*)hookZombieDrop, (void**)&origZombieDrop);
+	if (config["zombies_nofleshdrop"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN6Zombie12getDeathLootEv") | THUMB_BIT),
+				(void*)hookZombieDrop, (void**)&origZombieDrop);
 
-	if (inedible_flesh) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN8FoodItem3useER12ItemInstanceR6Player") | 1),
-					(void*)hookUseFood, (void**)&origUseFood);
+	if (config["inedible_flesh"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN8FoodItem3useER12ItemInstanceR6Player") | THUMB_BIT),
+				(void*)hookUseFood, (void**)&origUseFood);
 
-	if (rawchicken_nohunger) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN8FoodItem12setEatEffectEiiif") | 1),
-					(void*)hookSetFoodEffect, (void**)&origSetFoodEffect);
+	if (config["rawchicken_nohunger"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN8FoodItem12setEatEffectEiiif") | THUMB_BIT),
+				(void*)hookSetFoodEffect, (void**)&origSetFoodEffect);
 
-	if (no_babysquids) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN9AgableMob6setAgeEi") | 1),
-					(void*)hookSetAge, (void**)&origSetAge);
+	if (config["no_babysquids"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN9AgableMob6setAgeEi") | THUMB_BIT),
+				(void*)hookSetAge, (void**)&origSetAge);
 
-	if (no_ande_dior_gran) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN14BiomeDecorator17decorateDepthSpanEP10TileSourceR6RandomRK7TilePosiRSt10unique_ptrI7FeatureSt14default_deleteIS8_EEii") | 1),
-					(void*)hookBiomeDec, (void**)&origBiomeDec);
+	if (config["no_ande_dior_gran"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN14BiomeDecorator17decorateDepthSpanEP10TileSourceR6RandomRK7TilePosiRSt10unique_ptrI7FeatureSt14default_deleteIS8_EEii") | THUMB_BIT),
+				(void*)hookBiomeDec, (void**)&origBiomeDec);
 
-	if (no_ande_dior_gran_recipes) {
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN7Recipes15addShapedRecipeERK12ItemInstanceRKSsS4_RKSt6vectorINS_4TypeESaIS6_EE") | 1),
+	if (config["no_ande_dior_gran_recipes"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN7Recipes15addShapedRecipeERK12ItemInstanceRKSsS4_RKSt6vectorINS_4TypeESaIS6_EE") | THUMB_BIT),
 					(void*)hookAddShapedRecipe, (void**)&origAddShapedRecipe);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN7Recipes15addShapedRecipeERK12ItemInstanceRKSsRKSt6vectorINS_4TypeESaIS6_EE") | 1),
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN7Recipes15addShapedRecipeERK12ItemInstanceRKSsRKSt6vectorINS_4TypeESaIS6_EE") | THUMB_BIT),
 					(void*)hookAddShapedRecipe2, (void**)&origAddShapedRecipe2);
 	}
 
-	if (entity_lighting_fix) {
-		uintptr_t addr = (v0_11_1_2 ? 0x1BCB84: 0x2CACEC) + handle->base;
-		uintptr_t pageStart = addr & ~0xFFF;
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
-		*(uint16_t*)addr = 0xE002;
-		__builtin___clear_cache((char*)addr, (char*)addr + 2);
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_EXEC);
+	if (config["entity_lighting_fix"]) {
+	#if defined(__i386__)
+		uint16_t patch = 0x04EB;
+		mprotectPatch(0x1E1329, &patch, 2, true);
+	#else
+		uint16_t patch = 0xE002;
+		mprotectPatch(0x1BCB84, &patch, 2, true);
+	#endif
 	}
 
-	if (teleportup_fix) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZNK6Player16fixSpawnPositionER7TilePosSt6vectorIP10TileSourceSaIS4_EE") | 1),
-					(void*)hookSetPos, (void**)&origSetPos);
+	if (config["teleportup_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZNK6Player16fixSpawnPositionER7TilePosSt6vectorIP10TileSourceSaIS4_EE") | THUMB_BIT),
+				(void*)hookFixSpawnPos, (void**)&origFixSpawnPos);
 
-	if (furnace_descs) {
+	if (config["furnace_descs"]) {
 		InitDescriptions();
-		uintptr_t addr = v0_11_1_2 ? 0x37e699 : 0x3ab8dc;
-		str_convert = (void(*)(void*, std::string*))(addr + handle->base);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN13FurnaceScreen12updateResultEPK12ItemInstance") | 1),
+	#if defined(__i386__)
+		str_convert = (void(*)(void*, std::string*))(0x4C5460 + handle->base);
+	#else
+		str_convert = (void(*)(void*, std::string*))(0x37E699 + handle->base);
+	#endif
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN13FurnaceScreen12updateResultEPK12ItemInstance") | THUMB_BIT),
 					(void*)hookUpdateResult, (void**)&origUpdateResult);
 	}
 
-	if (more_smeltable_ores) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN14FurnaceRecipesC2Ev") | 1),
-					(void*)hookFurnaceCons, (void**)&origFurnaceCons);
+	if (config["more_smeltable_ores"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN14FurnaceRecipesC2Ev") | THUMB_BIT),
+				(void*)hookFurnaceCons, (void**)&origFurnaceCons);
 
-	if (mushislands_fix) {
-		uintptr_t addr = (v0_11_1_2 ? 0x1869FE: 0x296168) + handle->base;
-		uintptr_t pageStart = addr & ~0xFFF;
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
-		*((uint8_t*)addr + 1) = 0xDD;
-		__builtin___clear_cache((char*)addr, (char*)addr + 2);
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_EXEC);
+	if (config["mushislands_fix"]) {
+	#if defined(__i386__)
+		uint16_t patch = 0x8E0F;
+		mprotectPatch(0x188915, &patch, 2, true);
+	#else
+		uint16_t patch = 0xDD72;
+		mprotectPatch(0x1869FE, &patch, 2, true);
+	#endif
 	}
 
-	if (save_all_chunks) {
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN5Level16_createGeneratorE13GeneratorType") | 1),
-					(void*)hookCreateGenerator, (void**)&origCreateGenerator);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZNK10LevelChunk16needsTerrainSaveEi") | 1),
+	ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN5Level16_createGeneratorE13GeneratorType") | THUMB_BIT),
+				(void*)hookCreateGenerator, (void**)&origCreateGenerator);
+	if (config["save_all_chunks"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZNK10LevelChunk16needsTerrainSaveEi") | THUMB_BIT),
 					(void*)hookTerrainSave, (void**)&origTerrainSave);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN5Level20_saveSomeDirtyChunksEv") | 1),
-					(void*)hookSaveDirtyChunks, (void**)&origSaveDirtyChunks);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN10LevelChunk8setSavedEv") | 1),
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN10LevelChunk8setSavedEv") | THUMB_BIT),
 					(void*)hookChunkSetSaved, (void**)&origChunkSetSaved);
 	}
 
-	if (no_babyzombies) {
-		uintptr_t addr = (v0_11_1_2 ? 0x2D94D0: 0x2905D0) + handle->base;
-		uintptr_t pageStart = addr & ~0xFFF;
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
-		*(float*)addr = 0.0f;
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_EXEC);
+	if (config["no_babyzombies"]) {
+	#if defined(__i386__)
+		uint16_t patch = 0x9090;
+		mprotectPatch(0x3A2B5E, &patch, 2, false);
+	#else
+		float patch = 0.0f;
+		mprotectPatch(0x2D94D0, &patch, 4, false);
+	#endif
 	}
 
-	if (minecartboat_stutter_fix) {
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN6Player9tickWorldERK4Tick") | 1),
+	if (config["minecartboat_stutter_fix"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN6Player9tickWorldERK4Tick") | THUMB_BIT),
 					(void*)hookTickWorld, (void**)&origTickWorld);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN6Entity4tickER10TileSource") | 1),
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN6Entity4tickER10TileSource") | THUMB_BIT),
 					(void*)hookEntityTick, (void**)&origEntityTick);
 	}
 
-	if (bedkick_fix) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN7BedTile3useEP6Playeriii") | 1),
-					(void*)hookBedUse, (void**)&origBedUse);
+	if (config["bedkick_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN7BedTile3useEP6Playeriii") | THUMB_BIT),
+				(void*)hookBedUse, (void**)&origBedUse);
 
-	if (minecartboat_mp_fix) {
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN20ServerNetworkHandler6handleERKN6RakNet10RakNetGUIDEP16MovePlayerPacket") | 1),
+	if (config["minecartboat_mp_fix"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN20ServerNetworkHandler6handleERKN6RakNet10RakNetGUIDEP16MovePlayerPacket") | THUMB_BIT),
 					(void*)hookServerPlayerMoveHandler, (void**)&origServerPlayerMoveHandler);
-		MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN20MovementInterpolator4tickER6Entity") | 1),
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN20MovementInterpolator4tickER6Entity") | THUMB_BIT),
 					(void*)hookInterpolatorTick, (void**)&origInterpolatorTick);
-		uintptr_t addr = (v0_11_1_2 ? 0x2E520C: 0x179958) + handle->base;
-		uintptr_t pageStart = addr & ~0xFFF;
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
-		*((uint16_t*)addr) = 0x2300;
-		__builtin___clear_cache((char*)addr, (char*)addr + 2);
-		mprotect((void*)pageStart, 0x2000, PROT_READ | PROT_EXEC);
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN26LegacyClientNetworkHandler6handleERKN6RakNet10RakNetGUIDEP16MovePlayerPacket") | THUMB_BIT),
+					  (void*)hookClientHandlePlayerMove, (void**)&origClientHandlePlayerMove);
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN6Entity11startRidingERS_") | THUMB_BIT),
+					  (void*)hookStartRiding, (void**)&origStartRiding);
+	#if defined(__i386__)
+		uint16_t patch = 0x0FEB;
+		mprotectPatch(0x3B7A6F, &patch, 2, true);
+	#else
+		uint16_t patch = 0x2300;
+		mprotectPatch(0x2E520C, &patch, 2, true);
+	#endif
 	}
 
-	if (flyanimation_fix) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN3Mob14updateWalkAnimEv") | 1),
-					(void*)hookWalkingAnim, (void**)&origWalkingAnim);
+	if (config["flyanimation_fix"]) {
+	#if defined(__i386__)
+		uint64_t patch = 0x9090909090909090;
+		mprotectPatch(0x36E209, &patch, 8, true);
+	#else
+		uint32_t patch = 0xBF00BF00;
+		mprotectPatch(0x2BB05E, &patch, 4, true);
+	#endif
+	}
 
-	if (maxplayers != 5 || port != 19132) MSHookFunction((void*)((uintptr_t)dlsym(handle, "_ZN9Minecraft15hostMultiplayerEii") | 1),
-					(void*)hookServerStart, (void**)&origServerStart);
+	ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN11Tessellator8vertexUVEfffff") | THUMB_BIT),
+				(void*)hookAppendGlyph, (void**)&origAppendGlyph);
+	if (config["wide_cyrillic"]) {
+	#if defined(__i386__)
+		wideCharVec = (std::vector<int32_t>*)(handle->base + 0x112D460);
+		unsigned char patch[] = {0x89, 0xC2, 0x31, 0xF6, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+		mprotectPatch(0x18C8A8, patch, 16, true);
+	#else
+		wideCharVec = (std::vector<int32_t>*)(handle->base + 0xF22F80);
+		uint32_t patch = 0x0A00F240;
+		mprotectPatch(0x192878, &patch, 4, true);
+	#endif
+		for (int i = 0x0400; i <= 0x04FF; i++) wideCharVec->push_back(i);
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN4Font10_buildCharERSt6vectorINS_9GlyphQuadESaIS1_EEiRK5Colorbffb") | THUMB_BIT),
+					(void*)hookBuildChar, (void**)&origBuildChar);
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZNK4Font12getCharWidthEib") | THUMB_BIT),
+					(void*)hookGetCharWidth, (void**)&origGetCharWidth);
+	}
 
+	if (config["fishing_mp_fix"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZNK6Entity18getPosExtrapolatedEf") | THUMB_BIT),
+					(void*)hookGetFisherPosExtrapolated, (void**)&origGetFisherPosExtrapolated);
+	}
+
+	if (config["fishing_mp_fix"] || config["villager_prof_mp_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN17SynchedEntityData12assignValuesEPSt6vectorISt10unique_ptrI8DataItemSt14default_deleteIS2_EESaIS5_EEP6Entity") | THUMB_BIT),
+				  (void*)hookEntityAssignData, (void**)&origEntityAssignData);
+
+	if (config["removed_splashes"]) {
+	#if defined(__i386__)
+		uintptr_t addr = 0x651400;
+	#else
+		uintptr_t addr = 0x4493D8;
+	#endif
+		const char** old_splashes = *(const char***)(addr + handle->base);
+		for (int i = 0; i < 313; i++) splashes[i] = old_splashes[i];
+		for (int i = 0; i < 10; i++) splashes[313 + i] = new_splashes[i];
+		splashes[60] = new_splashes[10];
+		splashes[143] = new_splashes[11];
+		splashes[211] = new_splashes[12];
+		const char** ptr = splashes;
+		mprotectPatch(addr, &ptr, 4, false);
+	}
+
+	if (config["progressmsg_lang_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN14ProgressScreen18getProgressMessageEv") | THUMB_BIT),
+					(void*)hookProgressMessage, (void**)&origProgressMessage);
+
+	if (config["alwaysday_mp_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN5Level17setDayCycleActiveEb") | THUMB_BIT),
+					(void*)hookDayCycleSwitch, (void**)&origDayCycleSwitch);
+
+	if (config["flat_villages"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN15FlatLevelSource9loadChunkER10LevelChunk") | THUMB_BIT),
+					(void*)hookFlatLoadChunk, (void**)&origFlatLoadChunk);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN12VillagePiece22getAverageGroundHeightEP10TileSourceRK11BoundingBox") | THUMB_BIT),
+					(void*)hookGetVillageHeight, (void**)&origGetVillageHeight);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN11BiomeSource12containsOnlyEiiiRKSt6vectorIiSaIiEE") | THUMB_BIT),
+					(void*)hookVillageBiomeAllowed, (void**)&origVillageBiomeAllowed);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN15FlatLevelSource11postProcessER15ChunkViewSource") | THUMB_BIT),
+					  (void*)hookFlatPostProcess, nullptr);
+	#if defined(__i386__)
+		uint8_t patch[] = { 0xC6, 0x44, 0x24, 0x08, 0x02 };
+		mprotectPatch(0x16BC7C, &patch, 5, true);
+	#else
+		uint16_t patch = 0x2202;
+		mprotectPatch(0x172D80, &patch, 2, true);
+	#endif
+	}
+
+	if (config["flat_villages"] || config["villagers_spawn_fix"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN16StructureFeature11postProcessEP10TileSourceR6Randomii") | THUMB_BIT),
+					(void*)hookStructurePostProcess, (void**)&origStructurePostProcess);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN16StructureFeature17postProcessMobsAtEP10TileSourceiiR6Random") | THUMB_BIT),
+					(void*)hookStructurePostProcessMobs, (void**)&origStructurePostProcessMobs);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN3Mob12checkDespawnEPS_") | THUMB_BIT),
+					(void*)hookMobCheckDespawn, (void**)&origMobCheckDespawn);
+	}
+
+	if (config["srvlist_freeze_fix"]) {
+	#if defined(__i386__)
+		uint64_t patch = 0x00909090909090;
+		mprotectPatch(0x400100, &patch, 6, true);
+	#else
+		uint16_t patch = 0xBF00;
+		mprotectPatch(0x315D78, &patch, 2, true);
+	#endif
+	}
+
+	if (config["flat_survival"]) {
+	#if defined(__i386__)
+		uint32_t patch = 0x0090C031;
+		mprotectPatch(0x3684E8, &patch, 3, true);
+		uint16_t patch2 = 0x9090;
+		mprotectPatch(0x3658A1, &patch2, 2, true);
+	#else
+		uint32_t patch = 0xBF002700;
+		mprotectPatch(0x2B7A9E, &patch, 4, true);
+		uint16_t patch2 = 0xBF00;
+		mprotectPatch(0x2B60F2, &patch2, 2, true);
+	#endif
+	}
+
+	if (config["food_particles_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN14ParticleEngine8instanceE12ParticleTypeRK4Vec3S3_i") | THUMB_BIT),
+					(void*)hookParticleInstance, (void**)&origParticleInstance);
+
+	if (config["lava_flame_decrease"]) {
+	#if defined(__i386__)
+		uint8_t patch1[] = {0xBF, 0xAB, 0xAA, 0xAA, 0xAA};
+		mprotectPatch(0x397683, patch1, sizeof(patch1), true);
+
+		uint8_t patch2[] = {0xC1, 0xEA, 0x01, 0x8D, 0x04, 0x52};
+		mprotectPatch(0x397694, patch2, sizeof(patch2), true);
+
+		uint8_t patch3[] = {0x83, 0xE8, 0x01};
+		mprotectPatch(0x3976A1, patch3, sizeof(patch3), true);
+
+		uint8_t patch4[] = {0xC1, 0xEA, 0x01, 0x8D, 0x04, 0x52};
+		mprotectPatch(0x3976B8, patch4, sizeof(patch4), true);
+
+		uint8_t patch5[] = {0x83, 0xE8, 0x01};
+		mprotectPatch(0x3976C8, patch5, sizeof(patch5), true);
+
+		uint8_t patch6[] = {0xC1, 0xEA, 0x01};
+		mprotectPatch(0x3976E1, patch6, sizeof(patch6), true);
+
+		uint8_t patch7[] = {0x8D, 0x04, 0x52};
+		mprotectPatch(0x3976E4, patch7, sizeof(patch7), true);
+
+		uint8_t patch8[] = {0x83, 0xEF, 0x01};
+		mprotectPatch(0x3976EE, patch8, sizeof(patch8), true);
+	#else
+		uint64_t patch = 0x27AAF6CA27ABF64A;
+		mprotectPatch(0x2D20CA, &patch, 8, true);
+
+		uint64_t patch2 = 0x000242EB020852;
+		mprotectPatch(0x2D20F8, &patch2, 6, true);
+
+		uint32_t patch3 = 0x0901F1A9;
+		mprotectPatch(0x2D210E, &patch3, 4, true);
+
+		uint64_t patch4 = 0x0343EB030353EA4F;
+		mprotectPatch(0x2D211C, &patch4, 8, true);
+
+		uint32_t patch5 = 0x0801F1A8;
+		mprotectPatch(0x2D212A, &patch5, 4, true);
+
+		uint16_t patch6 = 0x0876;
+		mprotectPatch(0x2D2216, &patch6, 2, true);
+
+		uint32_t patch7 = 0x0646EB06;
+		mprotectPatch(0x2D2218, &patch7, 4, true);
+
+		uint16_t patch8 = 0x3F01;
+		mprotectPatch(0x2D2220, &patch8, 2, true);
+	#endif
+	}
+
+	if (config["unrestrained_creative"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN16FillingContainer13linkEmptySlotEi") | THUMB_BIT),
+					(void*)hookLinkEmptySlot, (void**)&origLinkEmptySlot);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN16FillingContainer7setItemEiP12ItemInstance") | THUMB_BIT),
+					(void*)hookSlotSetItem, (void**)&origSlotSetItem);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN23CreativeInventoryScreen21populateFilteredItemsEv") | THUMB_BIT),
+					(void*)hookAddCreativeItems, (void**)&origAddCreativeItems);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN23SurvivalInventoryScreen23addItemForInventoryPaneERi") | THUMB_BIT),
+					(void*)hookSurvivalInvSelect, (void**)&origSurvivalInvSelect);
+
+	#if defined(__i386__)
+		uint16_t patch = 0x9090;
+		mprotectPatch(0x401FE3, &patch, 2, true); // opening chests 1
+
+		uint16_t patch2 = 0x9090;
+		mprotectPatch(0x291B6D, &patch2, 2, true); // opening chests 2
+
+		uint64_t patch3 = 0x90000002EDE900B0;
+		mprotectPatch(0x2C4764, &patch3, 8, true); // slot counts in containers
+
+		uint16_t patch4 = 0x9090;
+		mprotectPatch(0x2D9DDA, &patch4, 2, true); // receiving items 1
+
+		uint16_t patch5 = 0x9090;
+		mprotectPatch(0x195181, &patch5, 2, true); // receiving items 2
+
+		uint64_t patch6 = 0xFFFFFFFFB8;
+		mprotectPatch(0x32D625, &patch6, 5, true); // no slot swapping
+
+		uint16_t patch7 = 0x9090;
+		mprotectPatch(0x26F02B, &patch7, 2, true); // dropping items
+
+		uint16_t patch8 = 0x9090;
+		mprotectPatch(0x291B0D, &patch2, 2, true); // opening furnaces
+
+		uint64_t patch9 = 0x909090909090;
+		mprotectPatch(0x193E76, &patch9, 6, true); // transfering items to furnaces
+
+		uint16_t patch10 = 0x9090;
+		mprotectPatch(0x291A2D, &patch10, 2, true); // opening crafting tables
+
+		uint16_t patch11 = 0x9090;
+		mprotectPatch(0x291AAD, &patch11, 2, true); // opening stonecutters
+
+		uint16_t patch12 = 0x0EEB;
+		mprotectPatch(0x19FEE0, &patch12, 2, true); // using nether reactors
+
+		uint32_t patch13 = 0x400045C6;
+		mprotectPatch(0x2C9048, &patch13, 4, true); // default items count increase from 5 to 64
+
+		uint64_t patch14 = 0x909090909090;
+		mprotectPatch(0x2AFCA3, &patch14, 6, true); // don't set the client's selected slot amount to 200
+	#else
+		uint16_t patch = 0xBF00;
+		mprotectPatch(0x31756A, &patch, 2, true); // opening chests 1
+
+		uint16_t patch2 = 0xE000;
+		mprotectPatch(0x22A8A6, &patch2, 2, true); // opening chests 2
+
+		uint32_t patch3 = 0x42802600;
+		mprotectPatch(0x24ADB4, &patch3, 4, true); // slot counts in containers
+
+		uint16_t patch4 = 0xBF00;
+		mprotectPatch(0x25936E, &patch4, 2, true); // receiving items 1
+
+		uint16_t patch5 = 0xBF00;
+		mprotectPatch(0x18CF06, &patch5, 2, true); // receiving items 2
+
+		uint32_t patch6 = 0x30FFF04F;
+		mprotectPatch(0x28DE1A, &patch6, 4, true); // no slot swapping
+
+		uint16_t patch7 = 0xBF00;
+		mprotectPatch(0x21257A, &patch7, 2, true); // dropping items
+
+		uint16_t patch8 = 0xE000;
+		mprotectPatch(0x22A876, &patch2, 2, true); // opening furnaces
+
+		uint16_t patch9 = 0xBF00;
+		mprotectPatch(0x18C408, &patch9, 2, true); // transfering items to furnaces
+
+		uint16_t patch10 = 0xBF00;
+		mprotectPatch(0x22A7F0, &patch10, 2, true); // opening crafting tables
+
+		uint16_t patch11 = 0xE000;
+		mprotectPatch(0x22A848, &patch11, 2, true); // opening stonecutters
+
+		uint32_t patch12 = 0x2000BF00;
+		mprotectPatch(0x18979A, &patch12, 4, true); // using nether reactors
+
+		uint16_t patch13 = 0x2740;
+		mprotectPatch(0x24ED60, &patch13, 2, true); // default items count increase from 5 to 64
+
+		uint16_t patch14 = 0xBF00;
+		mprotectPatch(0x23C30A, &patch14, 2, true); // don't set the client's selected slot amount to 200
+	#endif
+	}
+
+	if (config["unrestrained_creative"] || config["creative_no_start_items"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN9Inventory12setupDefaultEv") | THUMB_BIT),
+				(void*)hookInvSetup, (void**)&origInvSetup);
+
+	if (config["save_gamemode_change"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN9LevelDataC1EOS_") | THUMB_BIT),
+					  (void*)hookMoveLevelData, (void**)&origMoveLevelData); // don't reset time
+	#if defined(__i386__)
+		uint8_t patch[] = {0xE9, 0xCA, 0xFD, 0xFF, 0xFF, 0x90};
+		mprotectPatch(0x367E79, &patch, 6, true); // don't reset inventory
+	#else
+		uint16_t patch = 0xBF00;
+		mprotectPatch(0x2B75DE, &patch, 2, true); // don't reset inventory
+	#endif
+	}
+
+	if (config["slime_loot"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN5Slime12getDeathLootEv") | THUMB_BIT),
+					(void*)hookSlimeDropLoot, nullptr);
+
+	if (config["version_change"]) {
+	#if defined(__i386__)
+		uint16_t patch = 0x0002;
+		mprotectPatch(0x3D2335, &patch, 2, true);
+	#else
+		uint16_t patch = 0x2102;
+		mprotectPatch(0x2F154A, &patch, 2, true);
+	#endif
+	}
+
+	if (config["carpet_dupe_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN14WoolCarpetTile10canSurviveEP10TileSourceiii") | THUMB_BIT),
+				(void*)hookCarpetCanSurvive, (void**)&origCarpetCanSurvive);
+
+	if (config["invis_entities_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN20MovementInterpolator6lerpToERK4Vec3RK4Vec2i") | THUMB_BIT),
+				(void*)hookInterpolatorLerpTo, (void**)&origInterpolatorLerpTo);
+
+	if (config["village_furnace_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN12VillagePiece10placeBlockEP10TileSource8FullTileiiiRK11BoundingBox") | THUMB_BIT),
+				  (void*)hookVillagePlaceBlock, (void**)&origVillagePlaceBlock);
+
+	if (config["lang_scroll_fix"]) {
+	#if defined(__i386__)
+		uint64_t patch = 0x9090909090;
+		mprotectPatch(0x207400, &patch, 5, true);
+	#else
+		uint32_t patch = 0xBF00BF00;
+		mprotectPatch(0x1D20E8, &patch, 4, true);
+	#endif
+	}
+
+	if (config["riding_hand_fix"]) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN14PlayerRenderer10renderHandER6Playerf") | THUMB_BIT),
+				  (void*)hookRenderHand, (void**)&origRenderHand);
+
+	if (config["riding_walk_anim_fix"]) {
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN3Mob4hurtER18EntityDamageSourcei") | THUMB_BIT),
+					(void*)hookMobHurt, (void**)&origMobHurt);
+
+		ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN3Mob14updateWalkAnimEv") | THUMB_BIT),
+					(void*)hookWalkAnim, (void**)&origWalkAnim);
+	}
+
+	if (maxplayers != 5 || port != 19132) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN9Minecraft15hostMultiplayerEii") | THUMB_BIT),
+				(void*)hookHostMultiplayer, (void**)&origHostMultiplayer);
+
+	if (server_name.size()) ZzHookReplace((void*)((uintptr_t)dlsym(handle, "_ZN20ServerNetworkHandler24allowIncomingConnectionsESs") | THUMB_BIT),
+				  (void*)hookServerStart, (void**)&origServerStart);
+
+#if !defined(NINECRAFT)
 	const char* error = dlerror();
 	if (error) __android_log_print(ANDROID_LOG_INFO, "Better 0.11", "dlerror: %s", error);
 	return JNI_VERSION_1_2;
+#endif
 }
