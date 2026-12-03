@@ -2,5 +2,7 @@
 /res
 /libs
 /obj
-/iOS
+/iOS/.theos
+/iOS/packages
 /minecraftpe
+/vanilla-binaries

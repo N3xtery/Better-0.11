@@ -1,0 +1,9 @@
+Package: com.n3xtery.better011
+Name: Better 0.11
+Version: 1.2.1
+Architecture: iphoneos-arm
+Description: 0.11.2 update
+Maintainer: N3xtery
+Author: N3xtery
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)
